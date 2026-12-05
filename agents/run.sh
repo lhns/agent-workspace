@@ -62,10 +62,39 @@ local_build=${AGENTS_LOCAL_BUILD:-$(envval AGENTS_LOCAL_BUILD)}
 prefix=${AGENTS_IMAGE_PREFIX:-$(envval AGENTS_IMAGE_PREFIX)}
 prefix=${prefix:-ghcr.io/lhns/agent-workspace}
 
+# A rootless engine shows the user's files as 0:0 and root in the container is the user: only uid 0 writes
+# the bind mounts, so the agent becomes uid 0 (ADR 30). The derived image does it, like any other uid.
+rootless_root() {
+    echo "Warning: a rootless engine makes root in the container you, so the agents run as uid 0 (AGENTS_UID=1000 hides this)." >&2
+    uid=0; gid=0; uidtag=:uid-0-0
+}
+
+# Is this engine rootless? For engines whose info lacks SecurityOptions (Podman) by behaviour: a bind of a folder
+# we own shows owner 0 on a rootless engine. One short container run, remembered per engine in the user's cache
+# (key: DOCKER_HOST, context, engine id, host name) so later launches skip it. A failed probe is not remembered
+# and counts as "not rootless".
+rootless_engine() {
+    local f=${XDG_CACHE_HOME:-$HOME/.cache}/agent-workspace/rootless-probe key cached owner res
+    key="${DOCKER_HOST:-}|$(docker context show 2>/dev/null || true)|$(docker info -f '{{.ID}}' 2>/dev/null || true)|$(docker info -f '{{.Host.Hostname}}' 2>/dev/null || true)"
+    if cached=$(cat "$f" 2>/dev/null) && [ "${cached#* }" = "$key" ]; then
+        [ "${cached%% *}" = rootless ]
+        return
+    fi
+    [ -O shared ] || return 1
+    owner=$(docker run --rm --entrypoint stat -v "$PWD/shared:/probe:ro" agent-workspace-base -c %u /probe 2>/dev/null) || return 1
+    case $owner in
+        ''|*[!0-9]*) return 1 ;;
+        0) res=rootless ;;
+        *) res=normal ;;
+    esac
+    { mkdir -p "${f%/*}" && printf '%s %s\n' "$res" "$key" > "$f"; } 2>/dev/null || true
+    [ "$res" = rootless ]
+}
+
 # Linux containers on a Linux host: the container user takes the host's uid so the bind mounts stay writable (ADR 29).
 # AGENTS_UID=<uid>[:<gid>] forces it (1000 = no remap); empty means the host user's, on Linux only.
 # A derived image per uid is built on the image below (remap_image); uidtag is its tag, empty = the plain image.
-uid=; gid=; uidtag=
+uid=; gid=; uidtag=; probe=
 export AGENTS_IMAGE_TAG= # set only on the run calls, so `compose build` keeps building the plain images
 if [ "$platform" = linux ]; then
     want=${AGENTS_UID:-$(envval AGENTS_UID)}
@@ -81,16 +110,21 @@ if [ "$platform" = linux ]; then
     case $uid$gid in
         *[!0-9]*) echo "AGENTS_UID must be <uid>[:<gid>] with numbers, not '$want'" >&2; exit 1 ;;
     esac
-    if [ -z "$uid" ] || [ "$uid" = 1000 ]; then
-        uid=
+    if [ -z "$uid" ]; then
+        :
     elif [ "$uid" = 0 ]; then
         echo "Warning: the host user is root, so the agents keep uid 1000 and may not write your files (AGENTS_UID=<uid> sets another)." >&2
         uid=
+    elif [ "$uid" = 1000 ] && [ -n "$want" ]; then
+        uid= # AGENTS_UID=1000: no remap, and no look at the engine
     elif docker info -f '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
-        echo "Warning: rootless Docker maps uids itself, so the agents keep uid 1000 (AGENTS_UID=1000 hides this)." >&2
+        rootless_root
+    elif [ "$uid" = 1000 ]; then
         uid=
+        probe=1 # no remap needed unless the engine is rootless; Podman has no SecurityOptions, so rootless_engine asks it
     else
         uidtag=:uid-$uid-$gid
+        probe=1
     fi
 fi
 
@@ -167,6 +201,7 @@ remap_image() {
 FROM $src
 USER root
 RUN groupmod -o -g $gid agent && usermod -o -u $uid -g $gid agent \
+ && { [ $uid != 0 ] || sed -i '/^root:/s#:/root:#:/home/agent:#' /etc/passwd; } \
  && find / -xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
 USER agent
 DOCKERFILE
@@ -227,6 +262,7 @@ fi
 # The core (options, harness menu, last-harness) runs in the base image, with every argument
 # untouched.
 ensure_image base
+if [ -n "$probe" ] && rootless_engine; then rootless_root; fi
 remap_image base
 # Without a terminal the core must not swallow stdin meant for the harness (echo hi | run-agent claude -p).
 if [ -n "$tty" ]; then

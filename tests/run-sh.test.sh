@@ -6,6 +6,7 @@
 # `docker info` answers STUB_OSTYPE (default linux), or STUB_SECOPTS for the SecurityOptions query, and is not logged;
 # stub `uname -s` / `id` answer STUB_UNAME_S, STUB_UID and STUB_GID (default Linux 1000:1000, so the host user doesn't matter);
 # `image inspect` gives STUB_IMAGE_ID for the source image and STUB_LABEL (else fails: no derived image) for the label;
+# the rootless probe (`run --rm --entrypoint stat`) is logged, one line per run, to docker.log.probe and answers STUB_PROBE (default 1000), or fails for STUB_PROBE_FAIL=1;
 # STUB_VOLUME=1 makes the cache volume exist; a stub `cygpath` answers
 # STUB_WINPATH (or fails), so Windows containers can be played on any OS.
 # Runs on a temp copy of the repo with a scratch .env, so it leaves no state behind.
@@ -22,9 +23,17 @@ mkdir -p stub
 cat > stub/docker <<'STUB'
 #!/bin/sh
 if [ "${1:-}" = info ]; then
-    case "$*" in *SecurityOptions*) echo "${STUB_SECOPTS:-[\"name=seccomp,profile=default\"]}" ;; *) echo "${STUB_OSTYPE:-linux}" ;; esac
+    case "$*" in
+        *SecurityOptions*) echo "${STUB_SECOPTS:-[\"name=seccomp,profile=default\"]}" ;;
+        *"{{.ID}}"*) echo "${STUB_ENGINE:-engine1}" ;;
+        *) echo "${STUB_OSTYPE:-linux}" ;;
+    esac
     exit 0
 fi
+[ "${1:-}" != context ] || exit 0 # `context show`: part of the probe's cache key, not logged
+case "$*" in
+    "run --rm --entrypoint stat "*) echo probe >> "$STUB_LOG.probe"; [ -z "${STUB_PROBE_FAIL:-}" ] || exit 1; echo "${STUB_PROBE:-1000}"; exit 0 ;;
+esac
 echo "$*" >> "$STUB_LOG"
 case "$*" in
     "image inspect -f {{.Id}} "*) echo "${STUB_IMAGE_ID:-sha256:src}" ;;
@@ -77,13 +86,14 @@ case "${1:-}" in -u) echo "${STUB_UID:-1000}" ;; -g) echo "${STUB_GID:-1000}" ;;
 STUB
 REAL_UNAME=$(command -v uname); REAL_ID=$(command -v id); export REAL_UNAME REAL_ID
 chmod +x stub/docker stub/cygpath stub/uname stub/id
-export PATH=$work/stub:$PATH STUB_LOG=$work/docker.log AGENTS_LOCAL_BUILD=1
-unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID
+export XDG_CACHE_HOME=$work/xdg PATH=$work/stub:$PATH STUB_LOG=$work/docker.log AGENTS_LOCAL_BUILD=1
+unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID STUB_PROBE STUB_PROBE_FAIL STUB_ENGINE STUB_KEEP_CACHE
 
 fail=0
 # run <args...>: sets `out` (stdout+stderr), `code` and `calls` (the docker calls, "|"-separated).
 run() {
     rm -f "$STUB_LOG" "$STUB_LOG".*
+    [ -n "${STUB_KEEP_CACHE:-}" ] || rm -rf "$XDG_CACHE_HOME" # the probe's per-engine cache; STUB_KEEP_CACHE=1 keeps it
     out=$(bash agents/run.sh "$@" </dev/null 2>&1); code=$?
     calls=$(paste -sd'|' "$STUB_LOG" 2>/dev/null)
 }
@@ -307,7 +317,7 @@ check "a matching label skips the derived build and the volume chown" "$(! grep 
 STUB_UID=1001 STUB_GID=1002 STUB_LABEL=sha256:other run claude
 check "a label of another source image rebuilds" "$(grep -q "^build -t $b" "$STUB_LOG"; echo $?)"
 STUB_UID=1000 STUB_GID=1000 run claude
-check "linux host, uid 1000: no remap, no extra docker calls" "$(is 'image inspect agent-workspace-base|compose run --rm -T base claude|image inspect agent-workspace-claude|compose run --rm -T claude' && ! grep -q ':uid' "$STUB_LOG.tag"; echo $?)"
+check "linux host, uid 1000, normal engine: no remap, no extra docker calls in the log" "$(is 'image inspect agent-workspace-base|compose run --rm -T base claude|image inspect agent-workspace-claude|compose run --rm -T claude' && ! grep -q ':uid' "$STUB_LOG.tag"; echo $?)"
 STUB_UID=1000 AGENTS_UID=2000:2001 run claude
 check "AGENTS_UID forces uid and gid" "$(grep -q 'build -t agent-workspace-base:uid-2000-2001' "$STUB_LOG"; echo $?)"
 STUB_UID=1000 STUB_GID=1005 AGENTS_UID=2000 run claude
@@ -331,7 +341,41 @@ check "a non-Linux host with AGENTS_UID: the gid defaults to the uid" "$(grep -q
 STUB_OSTYPE=windows STUB_WINPATH='C:\x' STUB_UID=1001 AGENTS_UID=2000 run claude
 check "windows containers: never remapped" "$(! remapped; echo $?)"
 STUB_UID=1001 STUB_SECOPTS='["name=seccomp,profile=builtin","name=rootless"]' run claude
-check "rootless docker: one warning, no remap" "$(! remapped && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ] && [ "$code" = 0 ]; echo $?)"
+check "rootless docker: one warning, the agent becomes uid 0, no probe" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ] && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ] && [ "$code" = 0 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=0 run claude
+check "no SecurityOptions (Podman), probe says owner 0: rootless, the agent becomes uid 0" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! grep -q 'uid-1001' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ] && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=1001 run claude
+check "probe says the host uid: remap as usual, one probe" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE_FAIL=1 run claude
+check "a failing probe falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$code" = 0 ]; echo $?)"
+check "a failed probe is not cached" "$([ ! -e "$XDG_CACHE_HOME/agent-workspace/rootless-probe" ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=garbage run claude
+check "a non-numeric probe answer falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG"; echo $?)"
+# Host uid 1000 (the common one) is probed too: a rootless engine needs the agent as uid 0 there as well.
+STUB_UID=1000 STUB_PROBE=0 run claude
+check "host uid 1000, probe says rootless: the agent becomes uid 0" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
+STUB_UID=1000 STUB_PROBE=1000 run claude
+check "host uid 1000, probe says normal: no remap" "$(! remapped && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
+STUB_UID=1000 STUB_SECOPTS='["name=rootless"]' run claude
+check "host uid 1000, SecurityOptions says rootless: uid 0 without a probe" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
+STUB_UID=1000 STUB_PROBE_FAIL=1 run claude
+check "host uid 1000, failing probe: no remap" "$(! remapped && [ "$code" = 0 ]; echo $?)"
+# The answer is cached per engine: a hit skips the probe, another engine (key) probes again.
+STUB_UID=1000 STUB_PROBE=0 run claude
+STUB_KEEP_CACHE=1 STUB_UID=1000 STUB_PROBE=1000 run claude
+check "cache hit (rootless): no probe, the cached answer is used" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
+STUB_KEEP_CACHE=1 STUB_ENGINE=engine2 STUB_UID=1000 STUB_PROBE=1000 run claude
+check "another engine: probed again" "$(! remapped && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
+STUB_KEEP_CACHE=1 STUB_ENGINE=engine2 STUB_UID=1000 STUB_PROBE=0 run claude
+check "cache hit (normal): no probe, no remap" "$(! remapped && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
+STUB_KEEP_CACHE=1 STUB_ENGINE=engine1 STUB_UID=1000 STUB_PROBE=1000 run claude
+check "back on the first engine: probed again (one cache entry)" "$([ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
+STUB_UID=1001 AGENTS_UID=1000 STUB_PROBE=0 run claude
+check "AGENTS_UID=1000: no probe, no remap" "$(! remapped && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
+STUB_UID=1001 AGENTS_UID=1000 STUB_SECOPTS='["name=rootless"]' run claude
+check "AGENTS_UID=1000 also beats a rootless SecurityOptions" "$(! remapped; echo $?)"
+STUB_UNAME_S=Darwin STUB_UID=1000 STUB_PROBE=0 run claude
+check "a non-Linux host is not probed" "$(! remapped && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
 STUB_UID=0 STUB_GID=0 run claude
 check "uid 0: one warning, no remap" "$(! remapped && [ "$(printf '%s\n' "$out" | grep -c 'host user is root')" = 1 ] && [ "$code" = 0 ]; echo $?)"
 rm -f agents/*/.build*.sha256

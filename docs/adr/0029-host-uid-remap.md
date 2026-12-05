@@ -1,6 +1,6 @@
 # 29. The container user takes the host uid on Linux hosts
 
-Status: Accepted. Refines [ADR 12](0012-non-root-agent-user.md).
+Status: Accepted; the rootless case is superseded by [ADR 30](0030-rootless-engine-agent-uid-0.md). Refines [ADR 12](0012-non-root-agent-user.md).
 
 ## Context
 ADR 12 fixes the `agent` user at uid 1000. A Linux host user with another uid can't write the bind mounts (project, `shared/`, `agents/*/config`). The advised `user:` override broke ssh (no passwd entry), `~/.cache` and hermes, which refuses a home it doesn't own (ADR 16). Docker has no generally available idmapped bind mounts (Podman does), so the mounts can't be translated. CI hid the problem with `umask 000`.
