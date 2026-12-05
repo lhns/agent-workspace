@@ -87,8 +87,7 @@ rootless_engine() {
         0) res=rootless ;;
         *) res=normal ;;
     esac
-    { mkdir -p "${f%/*}" && printf '%s %s
-' "$res" "$key" > "$f"; } 2>/dev/null || true
+    { mkdir -p "${f%/*}" && printf '%s %s\n' "$res" "$key" > "$f"; } 2>/dev/null || true
     [ "$res" = rootless ]
 }
 

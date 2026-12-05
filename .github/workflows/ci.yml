@@ -300,10 +300,11 @@ jobs:
           set -o pipefail
           rm -rf ~/.cache/agent-workspace
           mkdir "$RUNNER_TEMP/uid1000"
-          printf '#!/bin/sh
-[ "${1:-}" = -u ] && { echo 1000; exit 0; }
-exec /usr/bin/id "$@"
-' > "$RUNNER_TEMP/uid1000/id"
+          cat > "$RUNNER_TEMP/uid1000/id" <<'SHIM'
+          #!/bin/sh
+          if [ "${1:-}" = -u ]; then echo 1000; exit 0; fi
+          exec /usr/bin/id "$@"
+          SHIM
           chmod +x "$RUNNER_TEMP/uid1000/id"
           PATH="$RUNNER_TEMP/uid1000:$PATH" ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned1000'" 2>&1 | tee launch1000.log
           grep -q 'rootless engine' launch1000.log
