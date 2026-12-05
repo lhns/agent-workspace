@@ -183,8 +183,8 @@ remap_image() {
 FROM $src
 USER root
 RUN groupmod -o -g $gid agent && usermod -o -u $uid -g $gid agent \
- && { [ $uid != 0 ] || sed -i 's#^root:\(.*\):/root:#root::/home/agent:#' /etc/passwd; } \
- && find /-xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
+ && { [ $uid != 0 ] || sed -i '/^root:/s#:/root:#:/home/agent:#' /etc/passwd; } \
+ && find / -xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
 USER agent
 DOCKERFILE
     ) || return 1
