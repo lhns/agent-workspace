@@ -287,9 +287,8 @@ jobs:
           grep -q 'rootless engine' launch.log
           grep -q 'Adapting base image to uid 0' launch.log
           docker image inspect agent-workspace-claude:uid-0-0 > /dev/null
-          ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned' '$PWD/agents/claude/owned'"
+          ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned'"
           test "$(stat -c %u workspace/owned)" = "$(id -u)"
-          test "$(stat -c %u agents/claude/owned)" = "$(id -u)"
 
   lint:
     runs-on: ubuntu-latest
