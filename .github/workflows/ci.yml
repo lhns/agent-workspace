@@ -256,7 +256,9 @@ jobs:
           podman system service --time=0 "unix://$sock" &
           for _ in $(seq 20); do [ -S "$sock" ] && break; sleep 1; done
           compose=$(command -v docker-compose || true)
-          [ -n "$compose" ] || compose=$(ls /usr/libexec/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose 2>/dev/null | head -n1)
+          for c in /usr/libexec/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose; do
+            [ -n "$compose" ] || [ ! -x "$c" ] || compose=$c
+          done
           mkdir "$RUNNER_TEMP/bin"
           cat > "$RUNNER_TEMP/bin/docker" <<SHIM
           #!/bin/sh
@@ -270,7 +272,7 @@ jobs:
       - name: The engine is rootless and has no name=rootless
         run: |
           docker info -f '{{.Host.Security.Rootless}}' | tee /dev/stderr | grep -qx true
-          ! docker info -f '{{json .SecurityOptions}}' 2>&1 | grep -q 'name=rootless'
+          if docker info -f '{{json .SecurityOptions}}' 2>&1 | grep -q 'name=rootless'; then echo 'unexpected name=rootless'; exit 1; fi
           echo "uid $(id -u)"
       - name: Create .env
         run: |
