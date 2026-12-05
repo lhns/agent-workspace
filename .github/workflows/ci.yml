@@ -241,6 +241,54 @@ jobs:
           grep -q '^launched$' base-pull.log
           if grep -q '^Building' base-pull.log; then echo "unexpected rebuild"; exit 1; fi
 
+  # Stock rootless Podman as `docker` on the runner: its info has no SecurityOptions, so the launcher must find
+  # the rootless engine by its probe (ADR 30). Podman's own CLI, not Docker's client on Podman's socket, which
+  # reports name=rootless; only `compose` goes through docker-compose on Podman's socket.
+  rootless-podman:
+    name: Linux path on rootless Podman
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: docker is rootless Podman
+        run: |
+          sock=$RUNNER_TEMP/podman.sock
+          podman system service --time=0 "unix://$sock" &
+          for _ in $(seq 20); do [ -S "$sock" ] && break; sleep 1; done
+          compose=$(command -v docker-compose || true)
+          [ -n "$compose" ] || compose=$(ls /usr/libexec/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose 2>/dev/null | head -n1)
+          mkdir "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/docker" <<SHIM
+          #!/bin/sh
+          if [ "\${1:-}" = compose ]; then shift; DOCKER_HOST=unix://$sock exec $compose "\$@"; fi
+          exec /usr/bin/podman "\$@"
+          SHIM
+          chmod +x "$RUNNER_TEMP/bin/docker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          podman --version
+          "$compose" version
+      - name: The engine is rootless and has no name=rootless
+        run: |
+          docker info -f '{{.Host.Security.Rootless}}' | tee /dev/stderr | grep -qx true
+          ! docker info -f '{{json .SecurityOptions}}' 2>&1 | grep -q 'name=rootless'
+          echo "uid $(id -u)"
+      - name: Create .env
+        run: |
+          cp .env.example .env
+          echo "# ci" >> .env
+      - name: Launch finds the engine rootless and the agent writes the workspace
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          set -o pipefail
+          ./run-agent.sh --harness claude --exec bash -c "$(cat tests/smoke.sh)" smoke claude "$PWD/workspace" 2>&1 | tee launch.log
+          grep -q 'rootless engine' launch.log
+          grep -q 'Adapting base image to uid 0' launch.log
+          docker image inspect agent-workspace-claude:uid-0-0 > /dev/null
+          ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned' '$PWD/agents/claude/owned'"
+          test "$(stat -c %u workspace/owned)" = "$(id -u)"
+          test "$(stat -c %u agents/claude/owned)" = "$(id -u)"
+
   lint:
     runs-on: ubuntu-latest
     steps:

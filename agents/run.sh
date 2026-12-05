@@ -62,10 +62,26 @@ local_build=${AGENTS_LOCAL_BUILD:-$(envval AGENTS_LOCAL_BUILD)}
 prefix=${AGENTS_IMAGE_PREFIX:-$(envval AGENTS_IMAGE_PREFIX)}
 prefix=${prefix:-ghcr.io/lhns/agent-workspace}
 
+# A rootless engine shows the user's files as 0:0 and root in the container is the user: only uid 0 writes
+# the bind mounts, so the agent becomes uid 0 (ADR 30). The derived image does it, like any other uid.
+rootless_root() {
+    echo "Warning: a rootless engine makes root in the container you, so the agents run as uid 0 (AGENTS_UID=1000 hides this)." >&2
+    uid=0; gid=0; uidtag=:uid-0-0
+}
+
+# Behavioural test for engines whose info lacks SecurityOptions (Podman): a bind of a folder we own shows
+# owner 0 on a rootless engine. One short container run; any failure counts as "not rootless".
+rootless_probe() {
+    local owner
+    [ -O shared ] || return 1
+    owner=$(docker run --rm --entrypoint stat -v "$PWD/shared:/probe:ro" agent-workspace-base -c %u /probe 2>/dev/null) || return 1
+    [ "$owner" = 0 ]
+}
+
 # Linux containers on a Linux host: the container user takes the host's uid so the bind mounts stay writable (ADR 29).
 # AGENTS_UID=<uid>[:<gid>] forces it (1000 = no remap); empty means the host user's, on Linux only.
 # A derived image per uid is built on the image below (remap_image); uidtag is its tag, empty = the plain image.
-uid=; gid=; uidtag=
+uid=; gid=; uidtag=; probe=
 export AGENTS_IMAGE_TAG= # set only on the run calls, so `compose build` keeps building the plain images
 if [ "$platform" = linux ]; then
     want=${AGENTS_UID:-$(envval AGENTS_UID)}
@@ -87,10 +103,10 @@ if [ "$platform" = linux ]; then
         echo "Warning: the host user is root, so the agents keep uid 1000 and may not write your files (AGENTS_UID=<uid> sets another)." >&2
         uid=
     elif docker info -f '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
-        echo "Warning: rootless Docker maps uids itself, so the agents keep uid 1000 (AGENTS_UID=1000 hides this)." >&2
-        uid=
+        rootless_root
     else
         uidtag=:uid-$uid-$gid
+        probe=1 # Podman has no SecurityOptions: once the base image exists, rootless_probe looks at the behaviour
     fi
 fi
 
@@ -167,7 +183,8 @@ remap_image() {
 FROM $src
 USER root
 RUN groupmod -o -g $gid agent && usermod -o -u $uid -g $gid agent \
- && find / -xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
+ && { [ $uid != 0 ] || usermod -d /home/agent root; } \
+ && find /-xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
 USER agent
 DOCKERFILE
     ) || return 1
@@ -227,6 +244,7 @@ fi
 # The core (options, harness menu, last-harness) runs in the base image, with every argument
 # untouched.
 ensure_image base
+if [ -n "$probe" ] && rootless_probe; then rootless_root; fi
 remap_image base
 # Without a terminal the core must not swallow stdin meant for the harness (echo hi | run-agent claude -p).
 if [ -n "$tty" ]; then

@@ -6,6 +6,7 @@
 # `docker info` answers STUB_OSTYPE (default linux), or STUB_SECOPTS for the SecurityOptions query, and is not logged;
 # stub `uname -s` / `id` answer STUB_UNAME_S, STUB_UID and STUB_GID (default Linux 1000:1000, so the host user doesn't matter);
 # `image inspect` gives STUB_IMAGE_ID for the source image and STUB_LABEL (else fails: no derived image) for the label;
+# the rootless probe (`run --rm --entrypoint stat`) is logged as `probe` and answers STUB_PROBE (default 1000), or fails for STUB_PROBE_FAIL=1;
 # STUB_VOLUME=1 makes the cache volume exist; a stub `cygpath` answers
 # STUB_WINPATH (or fails), so Windows containers can be played on any OS.
 # Runs on a temp copy of the repo with a scratch .env, so it leaves no state behind.
@@ -25,6 +26,9 @@ if [ "${1:-}" = info ]; then
     case "$*" in *SecurityOptions*) echo "${STUB_SECOPTS:-[\"name=seccomp,profile=default\"]}" ;; *) echo "${STUB_OSTYPE:-linux}" ;; esac
     exit 0
 fi
+case "$*" in
+    "run --rm --entrypoint stat "*) echo probe >> "$STUB_LOG"; [ -z "${STUB_PROBE_FAIL:-}" ] || exit 1; echo "${STUB_PROBE:-1000}"; exit 0 ;;
+esac
 echo "$*" >> "$STUB_LOG"
 case "$*" in
     "image inspect -f {{.Id}} "*) echo "${STUB_IMAGE_ID:-sha256:src}" ;;
@@ -78,7 +82,7 @@ STUB
 REAL_UNAME=$(command -v uname); REAL_ID=$(command -v id); export REAL_UNAME REAL_ID
 chmod +x stub/docker stub/cygpath stub/uname stub/id
 export PATH=$work/stub:$PATH STUB_LOG=$work/docker.log AGENTS_LOCAL_BUILD=1
-unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID
+unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID STUB_PROBE STUB_PROBE_FAIL
 
 fail=0
 # run <args...>: sets `out` (stdout+stderr), `code` and `calls` (the docker calls, "|"-separated).
@@ -296,7 +300,7 @@ lbl='image inspect -f {{index .Config.Labels "agent-workspace.uid-source"}}'
 remapped() { grep -q '^build ' "$STUB_LOG" || grep -q ':uid' "$STUB_LOG.tag"; }
 b=agent-workspace-base:uid-1001-1002; c=agent-workspace-claude:uid-1001-1002
 STUB_UID=1001 STUB_GID=1002 run claude
-check "linux host, uid 1001: base and harness are adapted before their runs" "$(is "compose build base|image inspect -f {{.Id}} agent-workspace-base|$lbl $b|build -t $b --label agent-workspace.uid-source=sha256:src $bargs -|volume inspect agent-workspace_cache|compose run --rm -T base claude|image inspect agent-workspace-base|compose build claude|image inspect -f {{.Id}} agent-workspace-claude|$lbl $c|build -t $c --label agent-workspace.uid-source=sha256:src $bargs -|compose run --rm -T claude"; echo $?)"
+check "linux host, uid 1001: base and harness are adapted before their runs" "$(is "compose build base|probe|image inspect -f {{.Id}} agent-workspace-base|$lbl $b|build -t $b --label agent-workspace.uid-source=sha256:src $bargs -|volume inspect agent-workspace_cache|compose run --rm -T base claude|image inspect agent-workspace-base|compose build claude|image inspect -f {{.Id}} agent-workspace-claude|$lbl $c|build -t $c --label agent-workspace.uid-source=sha256:src $bargs -|compose run --rm -T claude"; echo $?)"
 check "the tag reaches the run calls only, never compose build" "$([ "$(paste -sd'|' "$STUB_LOG.tag")" = 'build |run :uid-1001-1002|build |run :uid-1001-1002' ]; echo $?)"
 check "the adapting line is printed" "$(case $out in *"Adapting base image to uid 1001..."*) true ;; *) false ;; esac; echo $?)"
 check "no cache volume: nothing is chowned" "$(! grep -q 'chown' "$STUB_LOG"; echo $?)"
@@ -331,7 +335,19 @@ check "a non-Linux host with AGENTS_UID: the gid defaults to the uid" "$(grep -q
 STUB_OSTYPE=windows STUB_WINPATH='C:\x' STUB_UID=1001 AGENTS_UID=2000 run claude
 check "windows containers: never remapped" "$(! remapped; echo $?)"
 STUB_UID=1001 STUB_SECOPTS='["name=seccomp,profile=builtin","name=rootless"]' run claude
-check "rootless docker: one warning, no remap" "$(! remapped && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ] && [ "$code" = 0 ]; echo $?)"
+check "rootless docker: one warning, the agent becomes uid 0, no probe" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! grep -q '^probe$' "$STUB_LOG" && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ] && [ "$code" = 0 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=0 run claude
+check "no SecurityOptions (Podman), probe says owner 0: rootless, the agent becomes uid 0" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! grep -q 'uid-1001' "$STUB_LOG" && [ "$(grep -c '^probe$' "$STUB_LOG")" = 1 ] && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=1001 run claude
+check "probe says the host uid: remap as usual, one probe" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$(grep -c '^probe$' "$STUB_LOG")" = 1 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE_FAIL=1 run claude
+check "a failing probe falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$code" = 0 ]; echo $?)"
+STUB_UID=1001 STUB_PROBE=garbage run claude
+check "a non-numeric probe answer falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG"; echo $?)"
+STUB_UID=1000 STUB_PROBE=0 run claude
+check "no probe when nothing would be remapped (host uid 1000)" "$(! grep -q '^probe$' "$STUB_LOG"; echo $?)"
+STUB_UID=1001 AGENTS_UID=1000 STUB_PROBE=0 run claude
+check "no probe when nothing would be remapped (AGENTS_UID=1000)" "$(! grep -q '^probe$' "$STUB_LOG"; echo $?)"
 STUB_UID=0 STUB_GID=0 run claude
 check "uid 0: one warning, no remap" "$(! remapped && [ "$(printf '%s\n' "$out" | grep -c 'host user is root')" = 1 ] && [ "$code" = 0 ]; echo $?)"
 rm -f agents/*/.build*.sha256
