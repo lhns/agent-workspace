@@ -262,7 +262,7 @@ jobs:
           mkdir "$RUNNER_TEMP/bin"
           cat > "$RUNNER_TEMP/bin/docker" <<SHIM
           #!/bin/sh
-          if [ "\${1:-}" = compose ]; then shift; DOCKER_HOST=unix://$sock exec $compose "\$@"; fi
+          if [ "\${1:-}" = compose ]; then shift; DOCKER_BUILDKIT=0 COMPOSE_BAKE=false DOCKER_HOST=unix://$sock exec $compose "\$@"; fi
           exec /usr/bin/podman "\$@"
           SHIM
           chmod +x "$RUNNER_TEMP/bin/docker"
