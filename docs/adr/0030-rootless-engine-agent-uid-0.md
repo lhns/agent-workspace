@@ -11,6 +11,7 @@ A rootless engine (rootless Docker, rootless Podman, podman-portable) maps the h
 - A definite answer is cached per engine in `shared/.rootless-probe` (ignored, next to `.last-harness`), keyed on `DOCKER_HOST` and the engine id from the one `docker info` call that also reports `SecurityOptions`; without it (Podman) the docker context and host name. The key changing or the file missing re-probes; failures are never cached. So the cost is one short container run per engine, not per launch.
 - On a rootless engine the agent is remapped to uid 0:0 with the same derived image as any other uid (`agent-workspace-<name>:uid-0-0`), and the launcher says so once when it builds it ("Adapting base image to uid 0 (rootless engine)"); no per-launch warning, since this is the correct behaviour. Root's home is pointed at `/home/agent` so lookups by uid find the agent's home.
 - Claude Code refuses `--dangerously-skip-permissions` as root unless `IS_SANDBOX=1`; the claude harness sets it when it starts as uid 0.
+- As root GNU tar keeps the owners stored in an archive, which show up as foreign uids on the host (pi's own `fd` download did); `start.sh` sets `TAR_OPTIONS=--no-same-owner` when it runs as uid 0.
 
 ## Consequences
 - Files agents create belong to the host user on rootless engines too; CI checks it on stock rootless Podman.

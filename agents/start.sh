@@ -80,6 +80,9 @@ launch_cmd() {
     trap - TERM HUP INT
     # Made here, not in the image: a Windows volume can only be mounted on an empty directory.
     mkdir -p "$HOME/.cache/bin" 2>/dev/null || true
+    # As root (a rootless engine, ADR 30) GNU tar keeps an archive's owners, which become foreign uids on the
+    # host: pi's own fd download did. Files should belong to whoever unpacks them, as for any other user.
+    [ "$(id -u)" != 0 ] || export TAR_OPTIONS="--no-same-owner${TAR_OPTIONS:+ $TAR_OPTIONS}"
     strip_host_git 2>/dev/null || echo "start.sh: could not remove host-only settings from the git config" >&2
     write_instructions
     [ -n "$docker_active" ] || exec "$@"
