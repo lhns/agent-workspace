@@ -299,6 +299,7 @@ jobs:
           out=$(./run-agent.sh --harness claude --exec sh -c 'ANTHROPIC_API_KEY=sk-ant-invalid claude --dangerously-skip-permissions -p hi 2>&1; true' 2>&1)
           echo "$out"
           if grep -q 'root/sudo' <<<"$out"; then echo "claude refused to run as root"; exit 1; fi
+          # shellcheck disable=SC2016 # evaluated in the container
           ./run-agent.sh --harness claude --exec sh -c 'test "$(id -u)" = 0 && test "$IS_SANDBOX" = 1'
 
       # The runner is uid 1001; most users are uid 1000, which used to skip the remap logic entirely. An `id` that
