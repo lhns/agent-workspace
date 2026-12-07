@@ -284,12 +284,22 @@ jobs:
         run: |
           set -o pipefail
           ./run-agent.sh --harness claude --exec bash -c "$(cat tests/smoke.sh)" smoke claude "$PWD/workspace" 2>&1 | tee launch.log
-          grep -q 'rootless engine' launch.log
-          grep -q 'Adapting base image to uid 0' launch.log
+          grep -q 'Adapting base image to uid 0 (rootless engine)' launch.log
           docker image inspect agent-workspace-claude:uid-0-0 > /dev/null
           ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned'"
           test "$(stat -c %u workspace/owned)" = "$(id -u)"
-          test "$(cut -d' ' -f1 ~/.cache/agent-workspace/rootless-probe)" = rootless
+          test "$(cut -d' ' -f1 shared/.rootless-probe)" = rootless
+
+      # Harnesses start as uid 0 here: claude's root check (skip-permissions) would fire before any API call.
+      - name: Claude accepts --dangerously-skip-permissions as uid 0
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          # --version exits before the root check; -p with a made-up key reaches it, then fails on the key (no real call succeeds).
+          out=$(./run-agent.sh --harness claude --exec sh -c 'ANTHROPIC_API_KEY=sk-ant-invalid claude --dangerously-skip-permissions -p hi 2>&1; true' 2>&1)
+          echo "$out"
+          if grep -q 'root/sudo' <<<"$out"; then echo "claude refused to run as root"; exit 1; fi
+          ./run-agent.sh --harness claude --exec sh -c 'test "$(id -u)" = 0 && test "$IS_SANDBOX" = 1'
 
       # The runner is uid 1001; most users are uid 1000, which used to skip the remap logic entirely. An `id` that
       # answers 1000 for -u plays that host user (the probe runs again: no cache).
@@ -298,7 +308,7 @@ jobs:
           AGENTS_LOCAL_BUILD: "1"
         run: |
           set -o pipefail
-          rm -rf ~/.cache/agent-workspace
+          rm -f shared/.rootless-probe
           mkdir "$RUNNER_TEMP/uid1000"
           cat > "$RUNNER_TEMP/uid1000/id" <<'SHIM'
           #!/bin/sh
@@ -307,9 +317,8 @@ jobs:
           SHIM
           chmod +x "$RUNNER_TEMP/uid1000/id"
           PATH="$RUNNER_TEMP/uid1000:$PATH" ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned1000'" 2>&1 | tee launch1000.log
-          grep -q 'rootless engine' launch1000.log
           test "$(stat -c %u workspace/owned1000)" = "$(/usr/bin/id -u)"
-          test "$(cut -d' ' -f1 ~/.cache/agent-workspace/rootless-probe)" = rootless
+          test "$(cut -d' ' -f1 shared/.rootless-probe)" = rootless
 
   lint:
     runs-on: ubuntu-latest

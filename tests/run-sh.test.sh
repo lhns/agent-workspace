@@ -3,7 +3,7 @@
 # for the base service, plays the core (agents/launch.sh): it writes the hand-off files from
 # STUB_HARNESS (default claude), STUB_TARGET, or exits with STUB_CORE_CODE / writes nothing for
 # STUB_NO_HARNESS=1 (result "done"), or writes no result for STUB_NO_RESULT=1. The core's own logic is tested by tests/launch.test.sh.
-# `docker info` answers STUB_OSTYPE (default linux), or STUB_SECOPTS for the SecurityOptions query, and is not logged;
+# `docker info` answers STUB_OSTYPE (default linux), or STUB_SECOPTS|STUB_ENGINE for the SecurityOptions+ID query (fails for STUB_NOSECOPTS=1, like Podman), and is not logged;
 # stub `uname -s` / `id` answer STUB_UNAME_S, STUB_UID and STUB_GID (default Linux 1000:1000, so the host user doesn't matter);
 # `image inspect` gives STUB_IMAGE_ID for the source image and STUB_LABEL (else fails: no derived image) for the label;
 # the rootless probe (`run --rm --entrypoint stat`) is logged, one line per run, to docker.log.probe and answers STUB_PROBE (default 1000), or fails for STUB_PROBE_FAIL=1;
@@ -24,8 +24,7 @@ cat > stub/docker <<'STUB'
 #!/bin/sh
 if [ "${1:-}" = info ]; then
     case "$*" in
-        *SecurityOptions*) echo "${STUB_SECOPTS:-[\"name=seccomp,profile=default\"]}" ;;
-        *"{{.ID}}"*) echo "${STUB_ENGINE:-engine1}" ;;
+        *SecurityOptions*) [ -z "${STUB_NOSECOPTS:-}" ] || exit 1; echo "${STUB_SECOPTS:-[\"name=seccomp,profile=default\"]}|${STUB_ENGINE:-engine1}" ;;
         *) echo "${STUB_OSTYPE:-linux}" ;;
     esac
     exit 0
@@ -86,14 +85,14 @@ case "${1:-}" in -u) echo "${STUB_UID:-1000}" ;; -g) echo "${STUB_GID:-1000}" ;;
 STUB
 REAL_UNAME=$(command -v uname); REAL_ID=$(command -v id); export REAL_UNAME REAL_ID
 chmod +x stub/docker stub/cygpath stub/uname stub/id
-export XDG_CACHE_HOME=$work/xdg PATH=$work/stub:$PATH STUB_LOG=$work/docker.log AGENTS_LOCAL_BUILD=1
-unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID STUB_PROBE STUB_PROBE_FAIL STUB_ENGINE STUB_KEEP_CACHE
+export PATH=$work/stub:$PATH STUB_LOG=$work/docker.log AGENTS_LOCAL_BUILD=1
+unset AGENTS_HARNESS AGENTS_NONINTERACTIVE AGENTS_AUTORESUME WORKSPACE_DIR STUB_HARNESS STUB_TARGET STUB_CORE_CODE STUB_NO_HARNESS STUB_NO_RESULT STUB_BUILD_FAIL STUB_SLEEP STUB_OSTYPE STUB_WINPATH AGENTS_PLATFORM AGENTS_UID AGENTS_IMAGE_TAG STUB_UNAME_S STUB_UID STUB_GID STUB_SECOPTS STUB_LABEL STUB_VOLUME STUB_IMAGE_ID STUB_PROBE STUB_PROBE_FAIL STUB_ENGINE STUB_KEEP_CACHE STUB_NOSECOPTS
 
 fail=0
 # run <args...>: sets `out` (stdout+stderr), `code` and `calls` (the docker calls, "|"-separated).
 run() {
     rm -f "$STUB_LOG" "$STUB_LOG".*
-    [ -n "${STUB_KEEP_CACHE:-}" ] || rm -rf "$XDG_CACHE_HOME" # the probe's per-engine cache; STUB_KEEP_CACHE=1 keeps it
+    [ -n "${STUB_KEEP_CACHE:-}" ] || rm -f shared/.rootless-probe # the probe's per-engine cache; STUB_KEEP_CACHE=1 keeps it
     out=$(bash agents/run.sh "$@" </dev/null 2>&1); code=$?
     calls=$(paste -sd'|' "$STUB_LOG" 2>/dev/null)
 }
@@ -341,14 +340,16 @@ check "a non-Linux host with AGENTS_UID: the gid defaults to the uid" "$(grep -q
 STUB_OSTYPE=windows STUB_WINPATH='C:\x' STUB_UID=1001 AGENTS_UID=2000 run claude
 check "windows containers: never remapped" "$(! remapped; echo $?)"
 STUB_UID=1001 STUB_SECOPTS='["name=seccomp,profile=builtin","name=rootless"]' run claude
-check "rootless docker: one warning, the agent becomes uid 0, no probe" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ] && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ] && [ "$code" = 0 ]; echo $?)"
+check "rootless docker: said once when adapting, no warning, the agent becomes uid 0, no probe" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ] && [ "$(printf '%s\n' "$out" | grep -c 'Adapting base image to uid 0 (rootless engine)')" = 1 ] && ! printf '%s
+' "$out" | grep -qi warning && [ "$code" = 0 ]; echo $?)"
 STUB_UID=1001 STUB_PROBE=0 run claude
-check "no SecurityOptions (Podman), probe says owner 0: rootless, the agent becomes uid 0" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! grep -q 'uid-1001' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ] && [ "$(printf '%s\n' "$out" | grep -c rootless)" = 1 ]; echo $?)"
+check "no SecurityOptions (Podman), probe says owner 0: rootless, the agent becomes uid 0" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! grep -q 'uid-1001' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ] && [ "$(printf '%s\n' "$out" | grep -c 'Adapting base image to uid 0 (rootless engine)')" = 1 ] && ! printf '%s
+' "$out" | grep -qi warning; echo $?)"
 STUB_UID=1001 STUB_PROBE=1001 run claude
 check "probe says the host uid: remap as usual, one probe" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$(wc -l < "$STUB_LOG.probe")" = 1 ]; echo $?)"
 STUB_UID=1001 STUB_PROBE_FAIL=1 run claude
 check "a failing probe falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG" && [ "$code" = 0 ]; echo $?)"
-check "a failed probe is not cached" "$([ ! -e "$XDG_CACHE_HOME/agent-workspace/rootless-probe" ]; echo $?)"
+check "a failed probe is not cached" "$([ ! -e shared/.rootless-probe ]; echo $?)"
 STUB_UID=1001 STUB_PROBE=garbage run claude
 check "a non-numeric probe answer falls back to the remap" "$(grep -q 'build -t agent-workspace-base:uid-1001' "$STUB_LOG"; echo $?)"
 # Host uid 1000 (the common one) is probed too: a rootless engine needs the agent as uid 0 there as well.
@@ -376,6 +377,22 @@ STUB_UID=1001 AGENTS_UID=1000 STUB_SECOPTS='["name=rootless"]' run claude
 check "AGENTS_UID=1000 also beats a rootless SecurityOptions" "$(! remapped; echo $?)"
 STUB_UNAME_S=Darwin STUB_UID=1000 STUB_PROBE=0 run claude
 check "a non-Linux host is not probed" "$(! remapped && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
+# An explicit AGENTS_UID is taken literally: no SecurityOptions look, no probe.
+STUB_UID=1001 AGENTS_UID=2000 STUB_SECOPTS='["name=rootless"]' STUB_PROBE=0 run claude
+check "AGENTS_UID=2000 beats a rootless engine: remap to 2000, no probe, no rootless text" "$(grep -q 'build -t agent-workspace-base:uid-2000-' "$STUB_LOG" && ! grep -q 'uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ] && ! printf '%s
+' "$out" | grep -q rootless; echo $?)"
+STUB_UID=1001 AGENTS_UID=0 run claude
+check "AGENTS_UID=0: remap to 0:0 without a probe or a warning" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ] && ! printf '%s
+' "$out" | grep -qi 'warning\|rootless'; echo $?)"
+STUB_UID=0 STUB_GID=0 AGENTS_UID=0 run claude
+check "AGENTS_UID=0 with a root host user: remap to 0:0 too" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && ! printf '%s
+' "$out" | grep -qi warning; echo $?)"
+STUB_UID=1001 AGENTS_UID=0:5 run claude
+check "AGENTS_UID=0:5 keeps the gid" "$(grep -q 'build -t agent-workspace-base:uid-0-5' "$STUB_LOG"; echo $?)"
+# Podman has no SecurityOptions: the cache key falls back to the context and host name.
+STUB_NOSECOPTS=1 STUB_UID=1000 STUB_PROBE=0 run claude
+STUB_KEEP_CACHE=1 STUB_NOSECOPTS=1 STUB_UID=1000 STUB_PROBE=1000 run claude
+check "no SecurityOptions: the probe answer is cached too" "$(grep -q 'build -t agent-workspace-base:uid-0-0' "$STUB_LOG" && [ ! -e "$STUB_LOG.probe" ]; echo $?)"
 STUB_UID=0 STUB_GID=0 run claude
 check "uid 0: one warning, no remap" "$(! remapped && [ "$(printf '%s\n' "$out" | grep -c 'host user is root')" = 1 ] && [ "$code" = 0 ]; echo $?)"
 rm -f agents/*/.build*.sha256

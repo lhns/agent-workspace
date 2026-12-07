@@ -12,6 +12,11 @@ instructions="$HOME/.claude/CLAUDE.md"
 
 # Optional: prepare() runs in the harness container (start.sh only, not launch.sh) before the harness
 # starts, also with --exec. Use it to derive the harness's config from the environment; see cline.
+# Claude Code refuses --dangerously-skip-permissions as root unless it is told it runs in a sandbox, which
+# this container is (ADR 30: uid 0 on a rootless engine, or AGENTS_UID=0).
+prepare() {
+    [ "$(id -u)" != 0 ] || export IS_SANDBOX=1
+}
 
 # Sets `resume` (the command) when there is a conversation for $PWD, else returns 1.
 # A harness's own "continue" fails or falls back to another folder's session when there is none.
