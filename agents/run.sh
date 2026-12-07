@@ -62,10 +62,45 @@ local_build=${AGENTS_LOCAL_BUILD:-$(envval AGENTS_LOCAL_BUILD)}
 prefix=${AGENTS_IMAGE_PREFIX:-$(envval AGENTS_IMAGE_PREFIX)}
 prefix=${prefix:-ghcr.io/lhns/agent-workspace}
 
+# A rootless engine shows the user's files as 0:0 and root in the container is the user: only uid 0 writes
+# the bind mounts, so the agent becomes uid 0 (ADR 30). The derived image does it, like any other uid;
+# remap_image says why when it builds it.
+rootless=
+rootless_root() {
+    rootless=1; uid=0; gid=0; uidtag=:uid-0-0
+}
+
+# Is this engine rootless? For engines whose info lacks SecurityOptions (Podman) by behaviour: a bind of a folder
+# we own shows owner 0 on a rootless engine. One short container run, remembered per engine in shared/ (key:
+# DOCKER_HOST and the engine's info, which names its id) so later launches skip it. A failed probe is not
+# remembered and counts as "not rootless". The bind is --mount, which fails on a missing source (a remote daemon
+# without our folder) where -v would create it as root and read owner 0.
+rootless_engine() {
+    local f=shared/.rootless-probe key cached owner res
+    key="${DOCKER_HOST:-}|$engine_info"
+    if [ -z "$engine_info" ]; then # no SecurityOptions (Podman): its context and host name tell engines apart
+        key="$key|$(docker context show 2>/dev/null || true)|$(docker info -f '{{.Host.Hostname}}' 2>/dev/null || true)"
+    fi
+    if cached=$(cat "$f" 2>/dev/null) && [ "${cached#* }" = "$key" ]; then
+        [ "${cached%% *}" = rootless ]
+        return
+    fi
+    [ -O shared ] || return 1
+    owner=$(docker run --rm --entrypoint stat --mount "type=bind,source=$PWD/shared,target=/probe,readonly" agent-workspace-base -c %u /probe 2>/dev/null) || return 1
+    case $owner in
+        ''|*[!0-9]*) return 1 ;;
+        0) res=rootless ;;
+        *) res=normal ;;
+    esac
+    printf '%s %s\n' "$res" "$key" > "$f" 2>/dev/null || true
+    [ "$res" = rootless ]
+}
+
 # Linux containers on a Linux host: the container user takes the host's uid so the bind mounts stay writable (ADR 29).
-# AGENTS_UID=<uid>[:<gid>] forces it (1000 = no remap); empty means the host user's, on Linux only.
+# A non-empty AGENTS_UID=<uid>[:<gid>] is taken literally (1000 = no remap, 0 = root; no look at the engine);
+# empty means the host user's on Linux only, unless the engine is rootless (ADR 30).
 # A derived image per uid is built on the image below (remap_image); uidtag is its tag, empty = the plain image.
-uid=; gid=; uidtag=
+uid=; gid=; uidtag=; probe=; engine_info=
 export AGENTS_IMAGE_TAG= # set only on the run calls, so `compose build` keeps building the plain images
 if [ "$platform" = linux ]; then
     want=${AGENTS_UID:-$(envval AGENTS_UID)}
@@ -73,24 +108,27 @@ if [ "$platform" = linux ]; then
         uid=${want%%:*}
         case $want in *:*) gid=${want#*:} ;; *) gid= ;; esac
         if [ -z "$gid" ]; then
-            if [ "$(uname -s)" = Linux ]; then gid=$(id -g); else gid=$uid; fi
+            if [ "$uid" = 0 ]; then gid=0
+            elif [ "$(uname -s)" = Linux ]; then gid=$(id -g)
+            else gid=$uid; fi
         fi
+        case $uid$gid in
+            *[!0-9]*) echo "AGENTS_UID must be <uid>[:<gid>] with numbers, not '$want'" >&2; exit 1 ;;
+        esac
+        if [ "$uid" = 1000 ]; then uid=; else uidtag=:uid-$uid-$gid; fi
     elif [ "$(uname -s)" = Linux ]; then
         uid=$(id -u); gid=$(id -g)
-    fi
-    case $uid$gid in
-        *[!0-9]*) echo "AGENTS_UID must be <uid>[:<gid>] with numbers, not '$want'" >&2; exit 1 ;;
-    esac
-    if [ -z "$uid" ] || [ "$uid" = 1000 ]; then
-        uid=
-    elif [ "$uid" = 0 ]; then
-        echo "Warning: the host user is root, so the agents keep uid 1000 and may not write your files (AGENTS_UID=<uid> sets another)." >&2
-        uid=
-    elif docker info -f '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
-        echo "Warning: rootless Docker maps uids itself, so the agents keep uid 1000 (AGENTS_UID=1000 hides this)." >&2
-        uid=
-    else
-        uidtag=:uid-$uid-$gid
+        # One info call gives the rootless flag and the engine id (the probe's cache key); Podman's has neither.
+        engine_info=$(docker info -f '{{json .SecurityOptions}}|{{.ID}}' 2>/dev/null) || engine_info=
+        if [ "$uid" = 0 ]; then
+            echo "Warning: the host user is root, so the agents keep uid 1000 and may not write your files (AGENTS_UID=<uid> sets another)." >&2
+            uid=
+        elif case $engine_info in *name=rootless*) true ;; *) false ;; esac; then
+            rootless_root
+        else
+            probe=1 # Podman has no SecurityOptions, so rootless_engine asks the engine by behaviour
+            if [ "$uid" = 1000 ]; then uid=; else uidtag=:uid-$uid-$gid; fi
+        fi
     fi
 fi
 
@@ -157,7 +195,7 @@ remap_image() {
     id=$(docker image inspect -f '{{.Id}}' "$src") || return 1
     cur=$(docker image inspect -f "{{index .Config.Labels \"$label\"}}" "$src$uidtag" 2>/dev/null) || cur=
     [ "$cur" != "$id" ] || return 0
-    echo "Adapting $1 image to uid $uid..."
+    echo "Adapting $1 image to uid $uid${rootless:+ (rootless engine)}..."
     (
         export HTTP_PROXY=${HTTP_PROXY:-${http_proxy:-}} HTTPS_PROXY=${HTTPS_PROXY:-${https_proxy:-}} NO_PROXY=${NO_PROXY:-${no_proxy:-}}
         export http_proxy=${http_proxy:-$HTTP_PROXY} https_proxy=${https_proxy:-$HTTPS_PROXY} no_proxy=${no_proxy:-$NO_PROXY}
@@ -167,6 +205,7 @@ remap_image() {
 FROM $src
 USER root
 RUN groupmod -o -g $gid agent && usermod -o -u $uid -g $gid agent \
+ && { [ $uid != 0 ] || sed -i '/^root:/s#:/root:#:/home/agent:#' /etc/passwd; } \
  && find / -xdev \( -uid 1000 -o -gid 1000 \) -exec chown -h $uid:$gid {} +
 USER agent
 DOCKERFILE
@@ -227,6 +266,7 @@ fi
 # The core (options, harness menu, last-harness) runs in the base image, with every argument
 # untouched.
 ensure_image base
+if [ -n "$probe" ] && rootless_engine; then rootless_root; fi
 remap_image base
 # Without a terminal the core must not swallow stdin meant for the harness (echo hi | run-agent claude -p).
 if [ -n "$tty" ]; then

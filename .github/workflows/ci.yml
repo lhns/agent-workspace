@@ -241,6 +241,100 @@ jobs:
           grep -q '^launched$' base-pull.log
           if grep -q '^Building' base-pull.log; then echo "unexpected rebuild"; exit 1; fi
 
+  # Stock rootless Podman as `docker` on the runner: its info has no SecurityOptions, so the launcher must find
+  # the rootless engine by its probe (ADR 30). Podman's own CLI, not Docker's client on Podman's socket, which
+  # reports name=rootless; only `compose` goes through docker-compose on Podman's socket.
+  rootless-podman:
+    name: Linux path on rootless Podman
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: docker is rootless Podman
+        run: |
+          sock=$RUNNER_TEMP/podman.sock
+          podman system service --time=0 "unix://$sock" &
+          for _ in $(seq 20); do [ -S "$sock" ] && break; sleep 1; done
+          compose=$(command -v docker-compose || true)
+          for c in /usr/libexec/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose; do
+            [ -n "$compose" ] || [ ! -x "$c" ] || compose=$c
+          done
+          mkdir "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/docker" <<SHIM
+          #!/bin/sh
+          if [ "\${1:-}" = compose ]; then shift; DOCKER_BUILDKIT=0 COMPOSE_BAKE=false DOCKER_HOST=unix://$sock exec $compose "\$@"; fi
+          exec /usr/bin/podman "\$@"
+          SHIM
+          chmod +x "$RUNNER_TEMP/bin/docker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          podman --version
+          "$compose" version
+      - name: The engine is rootless and has no name=rootless
+        run: |
+          docker info -f '{{.Host.Security.Rootless}}' | tee /dev/stderr | grep -qx true
+          if docker info -f '{{json .SecurityOptions}}' 2>&1 | grep -q 'name=rootless'; then echo 'unexpected name=rootless'; exit 1; fi
+          echo "uid $(id -u)"
+      - name: Create .env
+        run: |
+          cp .env.example .env
+          echo "# ci" >> .env
+      - name: Launch finds the engine rootless and the agent writes the workspace
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          set -o pipefail
+          ./run-agent.sh --harness claude --exec bash -c "$(cat tests/smoke.sh)" smoke claude "$PWD/workspace" 2>&1 | tee launch.log
+          grep -q 'Adapting base image to uid 0 (rootless engine)' launch.log
+          docker image inspect agent-workspace-claude:uid-0-0 > /dev/null
+          ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned'"
+          test "$(stat -c %u workspace/owned)" = "$(id -u)"
+          test "$(cut -d' ' -f1 shared/.rootless-probe)" = rootless
+
+      # Harnesses start as uid 0 here: claude's root check (skip-permissions) would fire before any API call.
+      - name: Claude accepts --dangerously-skip-permissions as uid 0
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          # --version exits before the root check; -p with a made-up key reaches it, then fails on the key (no real call succeeds).
+          out=$(./run-agent.sh --harness claude --exec sh -c 'ANTHROPIC_API_KEY=sk-ant-invalid claude --dangerously-skip-permissions -p hi 2>&1; true' 2>&1)
+          echo "$out"
+          if grep -q 'root/sudo' <<<"$out"; then echo "claude refused to run as root"; exit 1; fi
+          # shellcheck disable=SC2016 # evaluated in the container
+          ./run-agent.sh --harness claude --exec sh -c 'test "$(id -u)" = 0 && test "$IS_SANDBOX" = 1'
+
+      # Every harness starts as uid 0 and writes its state into the folders the runner owns.
+      - name: The other harnesses run as uid 0
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          set -o pipefail
+          fail=
+          for h in opencode pi cline hermes; do
+            ./run-agent.sh --harness "$h" --exec bash -c "$(cat tests/smoke.sh)" smoke "$h" "$PWD/workspace"
+            bad=$(find "agents/$h" -not -user "$(id -u)" -printf '%u:%g %M %p\n' | head -20)
+            if [ -n "$bad" ]; then printf '%s left files the runner does not own:\n%s\n' "$h" "$bad"; fail=1; fi
+          done
+          [ -z "$fail" ]
+
+      # The runner is uid 1001; most users are uid 1000, which used to skip the remap logic entirely. An `id` that
+      # answers 1000 for -u plays that host user (the probe runs again: no cache).
+      - name: Host uid 1000 is probed too
+        env:
+          AGENTS_LOCAL_BUILD: "1"
+        run: |
+          set -o pipefail
+          rm -f shared/.rootless-probe
+          mkdir "$RUNNER_TEMP/uid1000"
+          cat > "$RUNNER_TEMP/uid1000/id" <<'SHIM'
+          #!/bin/sh
+          if [ "${1:-}" = -u ]; then echo 1000; exit 0; fi
+          exec /usr/bin/id "$@"
+          SHIM
+          chmod +x "$RUNNER_TEMP/uid1000/id"
+          PATH="$RUNNER_TEMP/uid1000:$PATH" ./run-agent.sh --harness claude --exec bash -c "touch '$PWD/workspace/owned1000'" 2>&1 | tee launch1000.log
+          test "$(stat -c %u workspace/owned1000)" = "$(/usr/bin/id -u)"
+          test "$(cut -d' ' -f1 shared/.rootless-probe)" = rootless
+
   lint:
     runs-on: ubuntu-latest
     steps:
