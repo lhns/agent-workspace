@@ -92,8 +92,7 @@ rootless_engine() {
         0) res=rootless ;;
         *) res=normal ;;
     esac
-    printf '%s %s
-' "$res" "$key" > "$f" 2>/dev/null || true
+    printf '%s %s\n' "$res" "$key" > "$f" 2>/dev/null || true
     [ "$res" = rootless ]
 }
 
