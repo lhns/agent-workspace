@@ -12,7 +12,7 @@ LABEL org.opencontainers.image.source=https://github.com/lhns/agent-workspace `
 # same major as the Linux image. The hashes of PortableGit and Python are pinned here: update them
 # with the version (sha256 of the file install.ps1 names; python.org publishes none).
 # renovate: datasource=node-version depName=node
-ARG NODE_VERSION=24.22.3
+ARG NODE_VERSION=24.24.0
 # renovate: datasource=github-releases depName=git-for-windows/git versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)\.windows\.(?<build>\d+)$
 ARG GIT_VERSION=v2.56.1.windows.2
 ARG GIT_SHA256=61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391
