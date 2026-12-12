@@ -5,8 +5,8 @@ FROM agent-workspace-base-windows
 # (%LOCALAPPDATA%\hermes: code, tools, dependency environments) and puts the command in
 # %LOCALAPPDATA%\hermes\bin.
 # renovate: datasource=github-tags depName=NousResearch/hermes-agent
-ARG HERMES_VERSION=v0.23.6
-ARG HERMES_COMMIT=a6d60eda2aa6d0bf59189a79647ca8e35600a141
+ARG HERMES_VERSION=v1.0.2
+ARG HERMES_COMMIT=750c82d8c6ea29fe0d431cd71d4baef86692eb64
 # Its dependency environments have paths past MAX_PATH.
 RUN reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1 /f
 # Download first, so a failed download (e.g. HTTP 429) can't build an empty image. The installer
