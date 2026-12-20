@@ -1,6 +1,6 @@
 # Shared by every harness image: OS, tools, user. Harness images build FROM it.
 # CI publishes this image once and builds the harness images on that published image, so they share its layers.
-FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
 LABEL org.opencontainers.image.source=https://github.com/lhns/agent-workspace \
       org.opencontainers.image.licenses=Apache-2.0
